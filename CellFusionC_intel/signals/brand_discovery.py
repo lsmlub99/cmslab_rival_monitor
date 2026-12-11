@@ -42,6 +42,18 @@ _MENTION_MIN = 2            # 한 번의 스냅샷에서 이 이상 언급돼야
 _WATCH_WINDOW_DAYS = 14     # 첫 목격 후 이 기간 안에 재등장해야 제안(넘으면 관찰 재시작)
 _MAX_HEADLINES = 110        # LLM 입력 상한(토큰·비용 관리)
 
+# 🔴 watching 은 **스스로 닫히지 않는다.** 재포착될 때마다 관찰 창이 리셋되니
+# 영원히 남고, 몇 달 뒤 다시 잡히면 또 슬랙 알림이 난다(정샘물: 9/29 관찰 →
+# 12/11 제안, 72일 뒤). 이 기간 동안 한 번도 안 잡히면 조용해진 것으로 보고 지운다.
+# **rejected 로 닫지 않고 지우는 이유**: rejected 는 영구 차단이라, 지금은 작지만
+# 나중에 진짜로 뜨는 브랜드를 영영 못 보게 된다. 지우면 다시 처음부터 관찰된다.
+_WATCH_EXPIRE_DAYS = 45
+
+# 제안(pending)이 이 기간 넘게 처리 안 되면 주 1회 상기시킨다.
+# 승격 알림은 한 번만 가고 끝이라, 사람이 놓치면 그대로 묻힌다 —
+# 실측으로 이퀄베리·설화수·헤라가 41일씩 방치돼 있었다.
+_PENDING_STALE_DAYS = 7
+
 # 브랜드가 아닌 것(유통사·플랫폼·제조사·그룹·일반명사) — LLM이 놓쳐도 여기서 확정 제거.
 _BLOCK = {
     # 유통·플랫폼
@@ -584,6 +596,21 @@ def run() -> dict:
         session.commit()
         logger.info("발견: 헤드라인 %d · 추출 %d · 신규 후보 %d",
                     len(headlines), len(extracted), len(new_candidates))
+        # 쌓인 것 정리 — 조용해진 관찰은 닫고, 묵은 제안은 상기시킨다.
+        # 수집 실패와 무관하게 돌아야 하므로 각각 따로 감싼다.
+        try:
+            expired = _expire_watching(session)
+            if expired:
+                logger.info("관찰 만료 정리: %d건 삭제(%d일 이상 조용)",
+                            expired, _WATCH_EXPIRE_DAYS)
+        except Exception as e:
+            logger.warning("관찰 만료 정리 실패: %s", e)
+        try:
+            stale = _remind_pending(session)
+            if stale:
+                logger.info("미처리 제안 상기: %d건", stale)
+        except Exception as e:
+            logger.warning("미처리 제안 상기 실패: %s", e)
     finally:
         session.close()
 
@@ -667,6 +694,64 @@ def _close_rejected(dropped: list[dict]) -> None:
             session.close()
     except Exception as e:
         logger.warning("탈락 후보 닫기 실패: %s", e)
+
+
+def _expire_watching(session) -> int:
+    """오래 조용한 watching 후보를 지운다. 반환: 지운 수.
+
+    지우기 전에 로그로 남긴다 — 어떤 이름이 사라졌는지 나중에 확인할 수 있어야 한다.
+    """
+    rows = session.execute(text(f"""
+        SELECT name, ko_name, last_seen FROM {DB_SCHEMA}.brand_candidates
+        WHERE status='watching' AND last_seen < CURRENT_DATE - :d
+        ORDER BY last_seen
+    """), {"d": _WATCH_EXPIRE_DAYS}).fetchall()
+    if not rows:
+        return 0
+    for n, ko, ls in rows:
+        logger.info("   🗑 관찰 만료(%s 이후 재포착 없음): %s%s",
+                    ls, n, f" ({ko})" if ko and ko != n else "")
+    session.execute(text(f"""
+        DELETE FROM {DB_SCHEMA}.brand_candidates
+        WHERE status='watching' AND last_seen < CURRENT_DATE - :d
+    """), {"d": _WATCH_EXPIRE_DAYS})
+    session.commit()
+    return len(rows)
+
+
+def _remind_pending(session) -> int:
+    """처리 안 된 제안을 주 1회 상기시킨다. 반환: 미처리 수.
+
+    승격 알림은 **한 번만** 가고 끝난다. 사람이 그때 못 보면 그대로 묻힌다 —
+    로레알이 37일, 설화수·헤라가 41일씩 그렇게 방치됐다.
+    월요일에만 보낸다. 매일 보내면 그것대로 소음이다.
+    """
+    from datetime import date
+    if date.today().weekday() != 0:          # 0=월요일
+        return 0
+    rows = session.execute(text(f"""
+        SELECT name, ko_name, mention_count, proposed_at::date,
+               CURRENT_DATE - proposed_at::date AS age
+        FROM {DB_SCHEMA}.brand_candidates
+        WHERE status='pending' AND proposed_at::date <= CURRENT_DATE - :d
+        ORDER BY proposed_at
+    """), {"d": _PENDING_STALE_DAYS}).fetchall()
+    if not rows:
+        return 0
+    try:
+        from notifications.slack import _post, mention_prefix
+    except Exception as e:
+        logger.warning("슬랙 모듈 로드 실패: %s", e)
+        return len(rows)
+    lines = [f"{mention_prefix()}*📋 미처리 브랜드 후보 {len(rows)}건* — 승인/제외를 기다리고 있어요",
+             "_봇에게(@멘션): `승인 <브랜드>` 등록 · `제외 <브랜드>` 무시_", ""]
+    for n, ko, cnt, at, age in rows[:12]:
+        label = n + (f" ({ko})" if ko and ko != n else "")
+        lines.append(f"• *{label}* — 언급 {cnt}건 · {age}일 방치 (제안 {at})")
+    if len(rows) > 12:
+        lines.append(f"_…외 {len(rows) - 12}건_")
+    _post({"text": "\n".join(lines)}, secondary=False)
+    return len(rows)
 
 
 def _notify_slack(cands: list[dict]) -> None:

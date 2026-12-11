@@ -403,10 +403,26 @@ BEAUTY_CONTEXT = (
 )
 
 
+# 🔴 **길이만으로는 못 거르는 표기** — 글자 수는 충분한데 한국어 일반명사이거나
+# 다른 브랜드 이름에 통째로 박혀 있는 것들. 여기 있는 표기는 **기계 대조를 건너뛰고
+# 무조건 LLM 판단으로 보낸다**(1차 게이트는 재현율용이고, 정밀도는 LLM이 책임진다).
+#
+# 실측(2026-12-11) — '오브제'가 세 글자라 '변별력 있음'으로 자동 통과했다.
+#   수집 444건 중 집계에 들어간 95건, 그중 진짜 브랜드 기사는 5건뿐이었다.
+#   걸린 것들: 현대리바트 거실장(가구) · 메종&오브제(디자인 전시회) ·
+#   오브제바이쿤달 / 명품오브제(다른 브랜드) · "대형 오브제가 어우러진"(조형물).
+# 한글은 뒤 경계를 못 잡아서('오브제'가 '오브제바이쿤달'에 박힌다) 부분일치까지 난다.
+_AMBIGUOUS_KO = {
+    "오브제",        # 조형물(일반명사) + 오브제바이쿤달·명품오브제·메종&오브제
+}
+
+
 def _is_distinctive(tok: str) -> bool:
     """단독으로(맥락 없이) 자동 통과시켜도 될 만큼 변별력 있는 표기인가."""
     t = tok.replace(" ", "").replace(".", "")
     if not t:
+        return False
+    if t in _AMBIGUOUS_KO:
         return False
     has_hangul = any("가" <= ch <= "힣" for ch in t)
     return len(t) >= (_MIN_KO_LEN if has_hangul else _MIN_LATIN_LEN)
@@ -440,6 +456,11 @@ def brand_mention_pattern(brand: str):
         if not t or key in seen:
             continue
         seen.add(key)
+        # 🔴 모호한 표기는 **약한 패턴으로도 안 넣는다.** 뷰티 맥락을 붙여도 못 거른다 —
+        # 오탐이 죄다 뷰티 기사 안에서 났다(딥티크 향수·뷰티 디바이스 론칭쇼).
+        # 기계 대조에서 빼면 `mentions_brand`가 False → 1차 게이트가 LLM에게 묻는다.
+        if key in {x.replace(" ", "").replace(".", "").lower() for x in _AMBIGUOUS_KO}:
+            continue
         rx = _tok_regex(t)
         if not rx:
             continue
